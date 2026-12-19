@@ -35,9 +35,13 @@ export default function App() {
 
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(records.slice(0, 50)));
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(records.slice(0, 20)));
     } catch {
-      // ignore storage quota overflow
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(records.slice(0, 5)));
+      } catch {
+        // ignore storage quota overflow
+      }
     }
   }, [records]);
 

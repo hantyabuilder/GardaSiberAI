@@ -2,6 +2,7 @@ import { GoogleGenAI } from '@google/genai';
 import type {
   AIThreatReport,
   AnalystChatMessage,
+  DirectoryScanSummary,
   ScanMode,
   StaticAnalysisResult,
 } from '../src/types/malware.ts';
@@ -27,12 +28,12 @@ const THREAT_REPORT_SCHEMA = {
     verdict: {
       type: 'string',
       enum: ['clean', 'suspicious', 'malicious'],
-      description: 'Vonis akhir tingkat ancaman objek yang dipindai.',
+      description: 'Vonis akhir tingkat ancaman objek atau direktori yang dipindai.',
     },
     threatFamily: {
       type: 'string',
       description:
-        'Klasifikasi keluarga atau jenis ancaman dalam bahasa singkat (contoh: "PowerShell Dropper", "Credential Phishing", "Bersih / Aman", "EICAR Test File").',
+        'Klasifikasi keluarga atau jenis ancaman dalam bahasa singkat (contoh: "PHP Webshell & Dropper", "Direktori Bersih", "Credential Phishing").',
     },
     confidence: {
       type: 'string',
@@ -41,17 +42,17 @@ const THREAT_REPORT_SCHEMA = {
     },
     riskScore: {
       type: 'integer',
-      description: 'Skor risiko 0 sampai 100 berdasarkan temuan statis dan konteks kode/URL.',
+      description: 'Skor risiko 0 sampai 100 berdasarkan temuan statis dan konteks kode/direktori.',
     },
     summary: {
       type: 'string',
       description:
-        'Ringkasan eksekutif dalam Bahasa Indonesia (2-3 kalimat) yang menjelaskan apakah sampel berbahaya, mencurigakan, atau aman.',
+        'Ringkasan eksekutif dalam Bahasa Indonesia (2-4 kalimat) yang menjelaskan apakah direktori, skrip, atau URL berbahaya, mencurigakan, atau aman.',
     },
     technicalAnalysis: {
       type: 'string',
       description:
-        'Analisis teknis mendalam dalam Bahasa Indonesia mengenai mekanisme kode, obfuskasi, indikasi IOC, atau risiko tautan.',
+        'Analisis teknis mendalam dalam Bahasa Indonesia mengenai berkas-berkas yang bermasalah, mekanisme backdoor/obfuskasi, indikasi IOC, atau risiko tautan.',
     },
     mitreTechniques: {
       type: 'array',
@@ -59,9 +60,9 @@ const THREAT_REPORT_SCHEMA = {
       items: {
         type: 'object',
         properties: {
-          id: { type: 'string', description: 'ID Teknik MITRE (contoh: T1059.001).' },
-          name: { type: 'string', description: 'Nama teknik (contoh: PowerShell).' },
-          tactic: { type: 'string', description: 'Taktik MITRE (contoh: Execution).' },
+          id: { type: 'string', description: 'ID Teknik MITRE (contoh: T1505.003).' },
+          name: { type: 'string', description: 'Nama teknik (contoh: Web Shell).' },
+          tactic: { type: 'string', description: 'Taktik MITRE (contoh: Persistence).' },
         },
         required: ['id', 'name', 'tactic'],
       },
@@ -94,22 +95,34 @@ export async function runAIThreatAnalysis(params: {
   targetName: string;
   inspectableContent: string;
   staticAnalysis: StaticAnalysisResult;
+  directorySummary?: DirectoryScanSummary;
 }): Promise<{ report: AIThreatReport; modelUsed: string }> {
   const ai = getGeminiClient();
 
-  const truncatedContent = params.inspectableContent.slice(0, 14_000);
+  const truncatedContent = params.inspectableContent.slice(0, 18_000);
+  const directoryHeader = params.directorySummary
+    ? [
+        `Lokasi Direktori: ${params.directorySummary.rootPath}`,
+        `Total Berkas Dipindai: ${params.directorySummary.totalFilesScanned}`,
+        `Rincian Vonis Statis: ${params.directorySummary.maliciousCount} Berbahaya, ${params.directorySummary.suspiciousCount} Mencurigakan, ${params.directorySummary.cleanCount} Bersih`,
+        `Entropi Tertinggi: ${params.directorySummary.maxEntropy}/8.00`,
+      ].join('\n')
+    : '';
+
   const prompt = [
     `Mode Pemindaian: ${params.mode.toUpperCase()}`,
     `Nama Target: ${params.targetName}`,
     `Tipe Terdeteksi: ${params.staticAnalysis.detectedType}`,
-    `SHA-256: ${params.staticAnalysis.sha256}`,
-    `Ukuran: ${params.staticAnalysis.sizeBytes} bytes`,
-    `Entropi Shannon: ${params.staticAnalysis.entropy}/8.00`,
+    `Hash / Fingerprint SHA-256: ${params.staticAnalysis.sha256}`,
+    `Total Ukuran: ${params.staticAnalysis.sizeBytes} bytes`,
+    `Entropi Maksimum: ${params.staticAnalysis.entropy}/8.00`,
     `Skor Heuristik Statis Awal: ${params.staticAnalysis.heuristicScore}/100 (${params.staticAnalysis.preliminaryVerdict})`,
+    directoryHeader,
     '',
     'Temuan Aturan Heuristik:',
     params.staticAnalysis.findings.length > 0
       ? params.staticAnalysis.findings
+          .slice(0, 25)
           .map(
             (f) =>
               `- [${f.severity.toUpperCase()}] ${f.ruleName} (${f.category}): ${f.description} | Bukti: ${f.matchedEvidence}`
@@ -123,17 +136,19 @@ export async function runAIThreatAnalysis(params: {
       params.staticAnalysis.iocs.pathsOrKeys
     )}`,
     '',
-    'Cuplikan Isi / Payload / String Target (jangan dieksekusi, hanya analisis statis):',
+    'Cuplikan Isi / Daftar Berkas & Payload Target (analisis statis saja):',
     '```',
     truncatedContent || '(tidak ada konten teks yang dapat dibaca)',
     '```',
-  ].join('\n');
+  ]
+    .filter(Boolean)
+    .join('\n');
 
   const interaction = await ai.interactions.create({
     model: DEFAULT_MODEL,
     input: prompt,
     system_instruction:
-      'Anda adalah Analis Keamanan Siber & Malware Reverse Engineer senior. Tugas Anda menganalisis berkas, skrip, atau URL secara objektif berdasarkan hasil inspeksi statis dan muatan teks yang diberikan. Bedakan secara akurat antara kode utilitas yang sah/bersih, file uji EICAR, skrip berbahaya/obfuskasi, dan tautan phishing. Seluruh penjelasan harus ditulis dalam Bahasa Indonesia yang jelas, teknis, dan akurat. Jangan melebih-lebihkan ancaman pada kode yang bersih.',
+      'Anda adalah Analis Keamanan Siber & Malware Reverse Engineer senior. Tugas Anda mengevaluasi hasil pemindaian direktori PC lokal, direktori server web, skrip, atau URL berdasarkan hasil inspeksi statis dan cuplikan berkas yang diberikan. Pada pemindaian direktori, identifikasi berkas mana yang merupakan webshell, dropper, backdoor, atau modifikasi .htaccess berbahaya, dan bedakan secara objektif dari berkas kode aplikasi yang sah. Seluruh penjelasan harus ditulis dalam Bahasa Indonesia yang jelas, teknis, dan akurat.',
     generation_config: {
       thinking_level: 'medium',
     },
@@ -184,7 +199,7 @@ export async function runAnalystFollowUpChat(params: {
     `- Temuan Heuristik: ${params.scanContext.findingsSummary}`,
     `- Ringkasan AI: ${params.scanContext.aiSummary}`,
     `- Analisis Teknis: ${params.scanContext.technicalAnalysis}`,
-    `- Cuplikan Target:\n${params.scanContext.samplePreview.slice(0, 6000)}`,
+    `- Cuplikan Target:\n${params.scanContext.samplePreview.slice(0, 7000)}`,
   ].join('\n');
 
   const conversationLines = params.history
@@ -200,7 +215,7 @@ export async function runAnalystFollowUpChat(params: {
     model: DEFAULT_MODEL,
     input: prompt,
     system_instruction:
-      'Anda adalah Asisten Analis Antimalware GardaSiber AI. Jawab pertanyaan pengguna dalam Bahasa Indonesia yang ringkas, terstruktur, dan fokus pada keamanan defensif, deobfuskasi, investigasi IOC, pembuatan YARA rule, serta langkah mitigasi insiden. Tolak permintaan untuk membuat malware ofensif atau eksploitasi berbahaya.',
+      'Anda adalah Asisten Analis Antimalware GardaSiber AI. Jawab pertanyaan pengguna dalam Bahasa Indonesia yang ringkas, terstruktur, dan fokus pada keamanan defensif, audit direktori server web maupun PC lokal, deobfuskasi, investigasi IOC, pembuatan YARA rule, serta langkah mitigasi insiden. Tolak permintaan untuk membuat malware ofensif atau eksploitasi berbahaya.',
     generation_config: {
       thinking_level: 'low',
     },

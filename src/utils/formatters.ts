@@ -46,8 +46,10 @@ export function getSeverityLabel(severity: SeverityLevel): string {
 
 export function getModeLabel(mode: ScanRecord['mode']): string {
   switch (mode) {
-    case 'file':
-      return 'Berkas';
+    case 'directory-local':
+      return 'Direktori Lokal PC';
+    case 'directory-server':
+      return 'Direktori Server Web';
     case 'script':
       return 'Skrip & Kode';
     case 'url':
@@ -66,9 +68,31 @@ export function buildMarkdownReport(record: ScanRecord): string {
     `- **Status Karantina**: ${record.quarantined ? 'Dikuarantina' : 'Tidak Dikuarantina'}`,
     `- **SHA-256**: \`${record.staticAnalysis.sha256}\``,
     `- **Tipe Terdeteksi**: ${record.staticAnalysis.detectedType}`,
-    `- **Entropi Shannon**: ${record.staticAnalysis.entropy}/8.00`,
+    `- **Entropi Maksimum**: ${record.staticAnalysis.entropy}/8.00`,
     ``,
   ];
+
+  if (record.directorySummary) {
+    const d = record.directorySummary;
+    lines.push(`## Ringkasan Pemindaian Direktori`);
+    lines.push(
+      `- **Total Berkas Dipindai**: ${d.totalFilesScanned} (${formatBytes(d.totalBytes)}, dilewati: ${d.skippedFiles})`
+    );
+    lines.push(
+      `- **Distribusi Vonis**: ${d.maliciousCount} Berbahaya, ${d.suspiciousCount} Mencurigakan, ${d.cleanCount} Bersih`
+    );
+    lines.push(``);
+    const flagged = d.files.filter((f) => f.verdict !== 'clean');
+    if (flagged.length > 0) {
+      lines.push(`### Berkas Terindikasi`);
+      for (const f of flagged) {
+        lines.push(
+          `- \`${f.relativePath}\` — **${getVerdictLabel(f.verdict)}** (Skor: ${f.heuristicScore}/100, SHA-256: \`${f.sha256.slice(0, 16)}...\`)`
+        );
+      }
+      lines.push(``);
+    }
+  }
 
   if (record.aiReport) {
     lines.push(`## Analisis AI (${record.aiReport.threatFamily})`);

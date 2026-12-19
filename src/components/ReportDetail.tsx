@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   ShieldAlert,
   ShieldCheck,
@@ -10,8 +10,11 @@ import {
   Copy,
   Check,
   AlertTriangle,
+  ChevronDown,
+  ChevronRight,
+  Search,
 } from 'lucide-react';
-import type { ScanRecord, ThreatVerdict } from '../types/malware';
+import type { DirectoryFileEntry, ScanRecord, ThreatVerdict } from '../types/malware';
 import {
   buildMarkdownReport,
   formatBytes,
@@ -34,21 +37,18 @@ function getVerdictVisual(verdict: ThreatVerdict) {
       return {
         icon: ShieldX,
         textClass: 'text-red-700',
-        surfaceClass: 'bg-red-50 border-red-200',
         barClass: 'bg-red-600',
       };
     case 'suspicious':
       return {
         icon: ShieldAlert,
         textClass: 'text-amber-700',
-        surfaceClass: 'bg-amber-50 border-amber-200',
         barClass: 'bg-amber-600',
       };
     case 'clean':
       return {
         icon: ShieldCheck,
         textClass: 'text-emerald-700',
-        surfaceClass: 'bg-emerald-50 border-emerald-200',
         barClass: 'bg-emerald-600',
       };
   }
@@ -61,6 +61,12 @@ export const ReportDetail: React.FC<ReportDetailProps> = ({
 }) => {
   const [copiedSha, setCopiedSha] = useState(false);
   const [copiedYara, setCopiedYara] = useState(false);
+  const [dirFilter, setDirFilter] = useState<'all' | 'flagged' | 'clean'>('all');
+  const [dirSearch, setDirSearch] = useState('');
+  const [expandedFile, setExpandedFile] = useState<string | null>(() => {
+    const firstFlagged = record.directorySummary?.files.find((f) => f.verdict !== 'clean');
+    return firstFlagged?.relativePath ?? null;
+  });
 
   const visual = getVerdictVisual(record.verdict);
   const VerdictIcon = visual.icon;
@@ -71,6 +77,21 @@ export const ReportDetail: React.FC<ReportDetailProps> = ({
     record.staticAnalysis.iocs.domains.length +
     record.staticAnalysis.iocs.emails.length +
     record.staticAnalysis.iocs.pathsOrKeys.length;
+
+  const filteredDirectoryFiles = useMemo(() => {
+    if (!record.directorySummary) return [];
+    const q = dirSearch.trim().toLowerCase();
+    return record.directorySummary.files.filter((f) => {
+      if (dirFilter === 'flagged' && f.verdict === 'clean') return false;
+      if (dirFilter === 'clean' && f.verdict !== 'clean') return false;
+      if (!q) return true;
+      return (
+        f.relativePath.toLowerCase().includes(q) ||
+        f.detectedType.toLowerCase().includes(q) ||
+        f.sha256.toLowerCase().includes(q)
+      );
+    });
+  }, [record.directorySummary, dirFilter, dirSearch]);
 
   const handleCopySha = async () => {
     await navigator.clipboard.writeText(record.staticAnalysis.sha256);
@@ -134,7 +155,7 @@ export const ReportDetail: React.FC<ReportDetailProps> = ({
             ) : (
               <>
                 <Lock className="h-3.5 w-3.5" aria-hidden="true" />
-                Karantina Objek
+                Karantina Target
               </>
             )}
           </button>
@@ -146,7 +167,7 @@ export const ReportDetail: React.FC<ReportDetailProps> = ({
         <div className="p-6 space-y-5">
           <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
             <div className="space-y-2 min-w-0">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <VerdictIcon className={`h-5 w-5 shrink-0 ${visual.textClass}`} aria-hidden="true" />
                 <span className={`text-sm font-semibold ${visual.textClass}`}>
                   {getVerdictLabel(record.verdict)}
@@ -209,38 +230,70 @@ export const ReportDetail: React.FC<ReportDetailProps> = ({
           </div>
 
           {/* 4-Column Flat KPI Strip */}
-          <div className="grid grid-cols-2 divide-y divide-slate-200 border-t border-slate-200 pt-5 sm:grid-cols-4 sm:divide-x sm:divide-y-0">
-            <div className="pb-3 sm:pb-0 sm:pr-4">
-              <p className="text-xs text-slate-500">Entropi Shannon</p>
-              <p className="mt-1 font-mono text-base font-semibold text-slate-900 tabular-nums">
-                {record.staticAnalysis.entropy.toFixed(2)} / 8.00
-              </p>
+          {record.directorySummary ? (
+            <div className="grid grid-cols-2 divide-y divide-slate-200 border-t border-slate-200 pt-5 sm:grid-cols-4 sm:divide-x sm:divide-y-0">
+              <div className="pb-3 sm:pb-0 sm:pr-4">
+                <p className="text-xs text-slate-500">Berkas Dipindai</p>
+                <p className="mt-1 font-mono text-base font-semibold text-slate-900 tabular-nums">
+                  {record.directorySummary.totalFilesScanned} berkas
+                </p>
+              </div>
+              <div className="pb-3 sm:px-4 sm:pb-0">
+                <p className="text-xs text-slate-500">Berkas Terindikasi</p>
+                <p className="mt-1 font-mono text-base font-semibold text-slate-900 tabular-nums">
+                  {record.directorySummary.maliciousCount + record.directorySummary.suspiciousCount}{' '}
+                  berkas
+                </p>
+              </div>
+              <div className="pt-3 sm:px-4 sm:pt-0">
+                <p className="text-xs text-slate-500">Entropi Tertinggi</p>
+                <p className="mt-1 font-mono text-base font-semibold text-slate-900 tabular-nums">
+                  {record.directorySummary.maxEntropy.toFixed(2)} / 8.00
+                </p>
+              </div>
+              <div className="pt-3 sm:pl-4 sm:pt-0">
+                <p className="text-xs text-slate-500">Indikator IOC</p>
+                <p className="mt-1 font-mono text-base font-semibold text-slate-900 tabular-nums">
+                  {totalIocs} entitas
+                </p>
+              </div>
             </div>
-            <div className="pb-3 sm:px-4 sm:pb-0">
-              <p className="text-xs text-slate-500">Temuan Heuristik</p>
-              <p className="mt-1 font-mono text-base font-semibold text-slate-900 tabular-nums">
-                {record.staticAnalysis.findings.length} aturan
-              </p>
+          ) : (
+            <div className="grid grid-cols-2 divide-y divide-slate-200 border-t border-slate-200 pt-5 sm:grid-cols-4 sm:divide-x sm:divide-y-0">
+              <div className="pb-3 sm:pb-0 sm:pr-4">
+                <p className="text-xs text-slate-500">Entropi Shannon</p>
+                <p className="mt-1 font-mono text-base font-semibold text-slate-900 tabular-nums">
+                  {record.staticAnalysis.entropy.toFixed(2)} / 8.00
+                </p>
+              </div>
+              <div className="pb-3 sm:px-4 sm:pb-0">
+                <p className="text-xs text-slate-500">Temuan Heuristik</p>
+                <p className="mt-1 font-mono text-base font-semibold text-slate-900 tabular-nums">
+                  {record.staticAnalysis.findings.length} aturan
+                </p>
+              </div>
+              <div className="pt-3 sm:px-4 sm:pt-0">
+                <p className="text-xs text-slate-500">Indikator IOC</p>
+                <p className="mt-1 font-mono text-base font-semibold text-slate-900 tabular-nums">
+                  {totalIocs} entitas
+                </p>
+              </div>
+              <div className="pt-3 sm:pl-4 sm:pt-0">
+                <p className="text-xs text-slate-500">Keyakinan AI</p>
+                <p className="mt-1 text-base font-semibold text-slate-900">
+                  {record.aiReport ? record.aiReport.confidence : 'Hanya Statis'}
+                </p>
+              </div>
             </div>
-            <div className="pt-3 sm:px-4 sm:pt-0">
-              <p className="text-xs text-slate-500">Indikator IOC</p>
-              <p className="mt-1 font-mono text-base font-semibold text-slate-900 tabular-nums">
-                {totalIocs} entitas
-              </p>
-            </div>
-            <div className="pt-3 sm:pl-4 sm:pt-0">
-              <p className="text-xs text-slate-500">Keyakinan AI</p>
-              <p className="mt-1 text-base font-semibold text-slate-900">
-                {record.aiReport ? record.aiReport.confidence : 'Hanya Statis'}
-              </p>
-            </div>
-          </div>
+          )}
         </div>
 
-        {/* SHA-256 Bar */}
+        {/* SHA-256 / Fingerprint Bar */}
         <div className="flex flex-col gap-2 border-t border-slate-200 bg-slate-50/70 px-6 py-3 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex items-center gap-2 min-w-0">
-            <span className="text-xs font-medium text-slate-500 shrink-0">SHA-256</span>
+            <span className="text-xs font-medium text-slate-500 shrink-0">
+              {record.directorySummary ? 'Sidik Direktori SHA-256' : 'SHA-256'}
+            </span>
             <code className="truncate font-mono text-xs text-slate-800">
               {record.staticAnalysis.sha256}
             </code>
@@ -278,6 +331,178 @@ export const ReportDetail: React.FC<ReportDetailProps> = ({
             </p>
           </div>
         </div>
+      )}
+
+      {/* Daftar Berkas dalam Direktori */}
+      {record.directorySummary && (
+        <section className="rounded-xl border border-slate-200 bg-white divide-y divide-slate-200">
+          <div className="flex flex-col gap-3 p-6 sm:flex-row sm:items-center sm:justify-between">
+            <div className="space-y-1">
+              <h2 className="text-base font-semibold text-slate-900">
+                Rincian Berkas dalam Direktori
+              </h2>
+              <p className="text-xs text-slate-500">
+                {record.directorySummary.maliciousCount} berbahaya ·{' '}
+                {record.directorySummary.suspiciousCount} mencurigakan ·{' '}
+                {record.directorySummary.cleanCount} bersih
+                {record.directorySummary.skippedFiles > 0
+                  ? ` · ${record.directorySummary.skippedFiles} dilewati`
+                  : ''}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative">
+                <Search
+                  className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
+                  aria-hidden="true"
+                />
+                <input
+                  type="text"
+                  value={dirSearch}
+                  onChange={(e) => setDirSearch(e.target.value)}
+                  placeholder="Filter path berkas..."
+                  className="w-44 rounded-lg border border-slate-200 bg-white py-1.5 pl-8 pr-2.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
+                />
+              </div>
+
+              <div className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-100 p-1">
+                {(
+                  [
+                    ['all', 'Semua'],
+                    ['flagged', 'Terindikasi'],
+                    ['clean', 'Bersih'],
+                  ] as const
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setDirFilter(key)}
+                    className={`rounded-md px-2.5 py-1 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                      dirFilter === key
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50/70 text-slate-500">
+                  <th className="px-6 py-2.5 font-medium">Jalur Berkas</th>
+                  <th className="px-4 py-2.5 font-medium">Tipe</th>
+                  <th className="px-4 py-2.5 font-medium">Vonis</th>
+                  <th className="px-4 py-2.5 text-right font-medium">Skor</th>
+                  <th className="px-4 py-2.5 text-right font-medium">Entropi</th>
+                  <th className="px-6 py-2.5 text-right font-medium">Ukuran</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200">
+                {filteredDirectoryFiles.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="px-6 py-8 text-center text-slate-500">
+                      Tidak ada berkas yang cocok dengan filter saat ini.
+                    </td>
+                  </tr>
+                ) : (
+                  filteredDirectoryFiles.map((file: DirectoryFileEntry) => {
+                    const isOpen = expandedFile === file.relativePath;
+                    const fv = getVerdictVisual(file.verdict);
+                    const FIcon = fv.icon;
+                    return (
+                      <React.Fragment key={file.relativePath}>
+                        <tr
+                          onClick={() =>
+                            setExpandedFile(isOpen ? null : file.relativePath)
+                          }
+                          className="h-10 cursor-pointer transition-colors hover:bg-slate-50/90"
+                        >
+                          <td className="px-6 py-2.5 font-mono text-slate-900">
+                            <span className="inline-flex items-center gap-2">
+                              {isOpen ? (
+                                <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                              ) : (
+                                <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                              )}
+                              <span className="break-all">{file.relativePath}</span>
+                            </span>
+                          </td>
+                          <td className="px-4 py-2.5 text-slate-600 whitespace-nowrap">
+                            {file.detectedType}
+                          </td>
+                          <td className="px-4 py-2.5 whitespace-nowrap">
+                            <span className={`inline-flex items-center gap-1.5 font-semibold ${fv.textClass}`}>
+                              <FIcon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                              {getVerdictLabel(file.verdict)}
+                            </span>
+                          </td>
+                          <td className="px-4 py-2.5 text-right font-mono font-semibold text-slate-900 tabular-nums whitespace-nowrap">
+                            {file.heuristicScore}/100
+                          </td>
+                          <td className="px-4 py-2.5 text-right font-mono text-slate-600 tabular-nums whitespace-nowrap">
+                            {file.entropy.toFixed(2)}
+                          </td>
+                          <td className="px-6 py-2.5 text-right font-mono text-slate-600 tabular-nums whitespace-nowrap">
+                            {formatBytes(file.sizeBytes)}
+                          </td>
+                        </tr>
+                        {isOpen && (
+                          <tr className="bg-slate-50/70">
+                            <td colSpan={6} className="px-6 py-4 space-y-3">
+                              <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600">
+                                <span>
+                                  SHA-256:{' '}
+                                  <code className="font-mono text-slate-800">{file.sha256}</code>
+                                </span>
+                              </div>
+
+                              {file.findings.length > 0 ? (
+                                <div className="space-y-1.5">
+                                  <p className="text-xs font-semibold text-slate-700">
+                                    Kecocokan Aturan ({file.findings.length}):
+                                  </p>
+                                  <ul className="space-y-1 text-xs text-slate-700">
+                                    {file.findings.map((f) => (
+                                      <li key={f.id}>
+                                        <span className="font-semibold text-slate-900">
+                                          [{getSeverityLabel(f.severity)}] {f.ruleName}
+                                        </span>{' '}
+                                        — {f.description}{' '}
+                                        <code className="font-mono text-red-700">
+                                          {f.matchedEvidence}
+                                        </code>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                </div>
+                              ) : (
+                                <p className="text-xs text-slate-600">
+                                  Tidak ada temuan heuristik berbahaya pada berkas ini.
+                                </p>
+                              )}
+
+                              {file.snippetPreview && (
+                                <pre className="max-h-48 overflow-auto rounded-lg bg-slate-950 p-3 font-mono text-[11px] leading-relaxed text-slate-100">
+                                  {file.snippetPreview}
+                                </pre>
+                              )}
+                            </td>
+                          </tr>
+                        )}
+                      </React.Fragment>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
       )}
 
       {/* Analisis AI */}
@@ -385,10 +610,10 @@ export const ReportDetail: React.FC<ReportDetailProps> = ({
         <div className="p-6 space-y-4">
           <div className="flex items-center justify-between">
             <h2 className="text-base font-semibold text-slate-900">
-              Temuan Heuristik Statis
+              Temuan Heuristik Statis Agregat
             </h2>
             <span className="font-mono text-xs text-slate-500 tabular-nums">
-              Skor Statis: {record.staticAnalysis.heuristicScore}/100
+              Skor Statis Maks: {record.staticAnalysis.heuristicScore}/100
             </span>
           </div>
 

@@ -1,13 +1,16 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
-  FileUp,
+  FolderUp,
+  Server,
   Code2,
   Globe,
   ShieldAlert,
   Loader2,
-  Upload,
+  Folder,
+  ArrowUp,
   CheckCircle2,
   AlertCircle,
+  ChevronRight,
 } from 'lucide-react';
 import { SAMPLE_PRESETS } from '../data/samplePayloads';
 import type { ScanMode, ScanRecord } from '../types/malware';
@@ -16,25 +19,206 @@ interface ScannerWorkspaceProps {
   onScanComplete: (record: ScanRecord) => void;
 }
 
+interface LocalCollectedFile {
+  relativePath: string;
+  file: File;
+}
+
+interface ServerBrowseResponse {
+  currentPath: string;
+  parentPath: string | null;
+  directories: { name: string; fullPath: string }[];
+  fileCount: number;
+  quickPaths: { label: string; path: string }[];
+}
+
+const EXCLUDED_SEGMENTS = new Set([
+  'node_modules',
+  '.git',
+  'dist',
+  '.next',
+  '.cache',
+  'vendor',
+  '__pycache__',
+]);
+
+const MAX_LOCAL_FILES = 350;
+const MAX_LOCAL_FILE_BYTES = 2 * 1024 * 1024;
+
 export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({ onScanComplete }) => {
-  const [mode, setMode] = useState<ScanMode>('file');
+  const [mode, setMode] = useState<ScanMode>('directory-local');
+  const [isScanning, setIsScanning] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  // Local PC Directory state
   const [isDragging, setIsDragging] = useState(false);
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [excludeLocalVendor, setExcludeLocalVendor] = useState(true);
+  const [localRootName, setLocalRootName] = useState('');
+  const [localFiles, setLocalFiles] = useState<LocalCollectedFile[]>([]);
+  const [localSkippedCount, setLocalSkippedCount] = useState(0);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Web Server Directory state
+  const [serverPathInput, setServerPathInput] = useState('');
+  const [excludeServerVendor, setExcludeServerVendor] = useState(true);
+  const [serverBrowse, setServerBrowse] = useState<ServerBrowseResponse | null>(null);
+  const [isBrowsingServer, setIsBrowsingServer] = useState(false);
+
+  // Script & URL state
   const [scriptLabel, setScriptLabel] = useState('skrip-analisis.ps1');
   const [scriptContent, setScriptContent] = useState('');
   const [urlInput, setUrlInput] = useState('');
-  const [isScanning, setIsScanning] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const handleFileChosen = (file: File | undefined) => {
+  const loadServerDirectory = async (targetPath?: string) => {
+    setIsBrowsingServer(true);
     setErrorMessage(null);
-    if (!file) return;
-    if (file.size > 8 * 1024 * 1024) {
-      setErrorMessage('Ukuran berkas melebihi batas maksimal 8 MB.');
+    try {
+      const qs = targetPath ? `?path=${encodeURIComponent(targetPath)}` : '';
+      const response = await fetch(`/api/server-fs/browse${qs}`);
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.error || 'Gagal membaca direktori server.');
+      }
+      setServerBrowse(data as ServerBrowseResponse);
+      setServerPathInput(data.currentPath);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Gagal mengakses direktori server.');
+    } finally {
+      setIsBrowsingServer(false);
+    }
+  };
+
+  useEffect(() => {
+    if (mode === 'directory-server' && !serverBrowse) {
+      loadServerDirectory();
+    }
+  }, [mode, serverBrowse]);
+
+  const filterAndSetLocalFiles = (rawEntries: LocalCollectedFile[], detectedRoot: string) => {
+    let skipped = 0;
+    const accepted: LocalCollectedFile[] = [];
+
+    for (const item of rawEntries) {
+      const segments = item.relativePath.split('/');
+      if (
+        excludeLocalVendor &&
+        segments.some((seg) => EXCLUDED_SEGMENTS.has(seg))
+      ) {
+        skipped++;
+        continue;
+      }
+      if (item.file.size === 0 || item.file.size > MAX_LOCAL_FILE_BYTES) {
+        skipped++;
+        continue;
+      }
+      if (accepted.length >= MAX_LOCAL_FILES) {
+        skipped++;
+        continue;
+      }
+      accepted.push(item);
+    }
+
+    setLocalRootName(detectedRoot);
+    setLocalFiles(accepted);
+    setLocalSkippedCount(skipped);
+    if (accepted.length === 0) {
+      setErrorMessage(
+        'Tidak ada berkas yang memenuhi kriteria pindai di dalam direktori tersebut (kosong, > 2 MB, atau seluruhnya terfilter).'
+      );
+    }
+  };
+
+  const handleLocalInputFiles = (fileList: FileList | null) => {
+    setErrorMessage(null);
+    if (!fileList || fileList.length === 0) return;
+
+    const rawEntries: LocalCollectedFile[] = [];
+    let rootFolder = 'Direktori Lokal PC';
+
+    for (let i = 0; i < fileList.length; i++) {
+      const file = fileList[i];
+      const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
+      if (i === 0 && rel.includes('/')) {
+        rootFolder = rel.split('/')[0];
+      }
+      rawEntries.push({ relativePath: rel, file });
+    }
+
+    filterAndSetLocalFiles(rawEntries, rootFolder);
+  };
+
+  const traverseDroppedEntry = async (
+    entry: FileSystemEntry,
+    prefix = ''
+  ): Promise<LocalCollectedFile[]> => {
+    if (entry.isFile) {
+      return new Promise((resolve) => {
+        (entry as FileSystemFileEntry).file(
+          (file) => {
+            const relPath = prefix ? `${prefix}/${file.name}` : file.name;
+            resolve([{ relativePath: relPath, file }]);
+          },
+          () => resolve([])
+        );
+      });
+    }
+    if (entry.isDirectory) {
+      const dirReader = (entry as FileSystemDirectoryEntry).createReader();
+      const readAllEntries = (): Promise<FileSystemEntry[]> =>
+        new Promise((resolve) => {
+          const all: FileSystemEntry[] = [];
+          const readBatch = () => {
+            dirReader.readEntries(
+              (batch) => {
+                if (batch.length === 0) {
+                  resolve(all);
+                } else {
+                  all.push(...batch);
+                  readBatch();
+                }
+              },
+              () => resolve(all)
+            );
+          };
+          readBatch();
+        });
+
+      const children = await readAllEntries();
+      const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
+      const nested = await Promise.all(
+        children.map((child) => traverseDroppedEntry(child, nextPrefix))
+      );
+      return nested.flat();
+    }
+    return [];
+  };
+
+  const handleFolderDrop = async (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsDragging(false);
+    setErrorMessage(null);
+
+    const items = e.dataTransfer.items;
+    if (!items || items.length === 0) return;
+
+    const entries: FileSystemEntry[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const entry = items[i].webkitGetAsEntry?.();
+      if (entry) entries.push(entry);
+    }
+
+    if (entries.length === 0) {
+      handleLocalInputFiles(e.dataTransfer.files);
       return;
     }
-    setSelectedFile(file);
+
+    const collected = (
+      await Promise.all(entries.map((entry) => traverseDroppedEntry(entry, '')))
+    ).flat();
+
+    const rootName =
+      entries.length === 1 && entries[0].isDirectory ? entries[0].name : 'Direktori Pilihan PC';
+    filterAndSetLocalFiles(collected, rootName);
   };
 
   const fileToBase64 = (file: File): Promise<string> =>
@@ -45,34 +229,91 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({ onScanComple
         const base64 = result.includes(',') ? result.split(',')[1] : result;
         resolve(base64);
       };
-      reader.onerror = () => reject(new Error('Gagal membaca berkas lokal.'));
+      reader.onerror = () => reject(new Error(`Gagal membaca berkas: ${file.name}`));
       reader.readAsDataURL(file);
     });
 
-  const handleScanFile = async () => {
-    if (!selectedFile) {
-      setErrorMessage('Pilih atau jatuhkan berkas terlebih dahulu.');
+  const handleScanLocalDirectory = async () => {
+    if (localFiles.length === 0) {
+      setErrorMessage('Pilih atau jatuhkan direktori dari komputer Anda terlebih dahulu.');
       return;
     }
     setIsScanning(true);
     setErrorMessage(null);
     try {
-      const contentBase64 = await fileToBase64(selectedFile);
-      const response = await fetch('/api/scan/file', {
+      const encodedFiles = await Promise.all(
+        localFiles.map(async (item) => ({
+          relativePath: item.relativePath,
+          contentBase64: await fileToBase64(item.file),
+        }))
+      );
+
+      const response = await fetch('/api/scan/directory-local', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          filename: selectedFile.name,
-          contentBase64,
+          rootName: localRootName,
+          files: encodedFiles,
+          skippedFiles: localSkippedCount,
         }),
       });
       const data = await response.json();
       if (!response.ok) {
-        throw new Error(data.error || 'Pemindaian berkas gagal.');
+        throw new Error(data.error || 'Pemindaian direktori lokal gagal.');
       }
       onScanComplete(data as ScanRecord);
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Gagal terhubung ke layanan pemindai.');
+      setErrorMessage(err instanceof Error ? err.message : 'Gagal memindai direktori lokal.');
+    } finally {
+      setIsScanning(false);
+    }
+  };
+
+  const handleScanServerDirectory = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const target = serverPathInput.trim() || serverBrowse?.currentPath;
+    if (!target) {
+      setErrorMessage('Masukkan jalur direktori server web yang akan dipindai.');
+      return;
+    }
+    setIsScanning(true);
+    setErrorMessage(null);
+    try {
+      const response = await fetch('/api/scan/directory-server', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetPath: target,
+          excludeVendorDirs: excludeServerVendor,
+          maxFiles: 350,
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.error || 'Pemindaian direktori server gagal.');
+      }
+      onScanComplete(data as ScanRecord);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Gagal memindai direktori server.');
+    } finally {
+      setIsScanning(false);
+    }
+  };
+
+  const handleScanDemoWebroot = async () => {
+    setIsScanning(true);
+    setErrorMessage(null);
+    try {
+      const response = await fetch('/api/scan/demo-webroot', {
+        method: 'POST',
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.error || 'Simulasi direktori web gagal dijalankan.');
+      }
+      onScanComplete(data as ScanRecord);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Gagal menjalankan simulasi direktori.');
     } finally {
       setIsScanning(false);
     }
@@ -149,38 +390,54 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({ onScanComple
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+      <div className="flex flex-col gap-4 xl:flex-row xl:items-end xl:justify-between">
         <div className="space-y-1.5">
           <h1 className="text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">
-            Pemindai Ancaman &amp; Analisis AI
+            Pemindai Direktori &amp; Analisis Ancaman AI
           </h1>
           <p className="max-w-2xl text-sm leading-relaxed text-slate-600">
-            Inspeksi berkas, skrip mencurigakan, dan tautan phishing tanpa mengeksekusi muatan.
-            Menggabungkan pencocokan heuristik statis, entropi SHA-256, dan evaluasi mendalam AI.
+            Audit seluruh isi folder pada PC lokal maupun direktori server web untuk mendeteksi webshell, backdoor, modifikasi .htaccess, skrip terobfuskasi, dan tautan phishing.
           </p>
         </div>
 
         <div
           role="tablist"
           aria-label="Mode Pemindaian"
-          className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-slate-100 p-1"
+          className="inline-flex flex-wrap shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-slate-100 p-1 self-start xl:self-auto"
         >
           <button
             type="button"
             role="tab"
-            aria-selected={mode === 'file'}
+            aria-selected={mode === 'directory-local'}
             onClick={() => {
-              setMode('file');
+              setMode('directory-local');
               setErrorMessage(null);
             }}
             className={`inline-flex items-center gap-2 rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
-              mode === 'file'
+              mode === 'directory-local'
                 ? 'bg-white text-slate-900 shadow-xs'
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            <FileUp className="h-3.5 w-3.5" aria-hidden="true" />
-            Berkas
+            <FolderUp className="h-3.5 w-3.5" aria-hidden="true" />
+            Direktori PC Lokal
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'directory-server'}
+            onClick={() => {
+              setMode('directory-server');
+              setErrorMessage(null);
+            }}
+            className={`inline-flex items-center gap-2 rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+              mode === 'directory-server'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Server className="h-3.5 w-3.5" aria-hidden="true" />
+            Direktori Server Web
           </button>
           <button
             type="button"
@@ -230,103 +487,261 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({ onScanComple
       )}
 
       <section className="rounded-xl border border-slate-200 bg-white">
-        {mode === 'file' && (
-          <div className="p-6 space-y-6">
+        {mode === 'directory-local' && (
+          <div className="p-6 space-y-5">
             <div
               onDragOver={(e) => {
                 e.preventDefault();
                 setIsDragging(true);
               }}
               onDragLeave={() => setIsDragging(false)}
-              onDrop={(e) => {
-                e.preventDefault();
-                setIsDragging(false);
-                handleFileChosen(e.dataTransfer.files?.[0]);
-              }}
-              onClick={() => fileInputRef.current?.click()}
+              onDrop={handleFolderDrop}
+              onClick={() => folderInputRef.current?.click()}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' || e.key === ' ') {
                   e.preventDefault();
-                  fileInputRef.current?.click();
+                  folderInputRef.current?.click();
                 }
               }}
               role="button"
               tabIndex={0}
-              aria-label="Unggah berkas untuk dipindai"
-              className={`flex cursor-pointer flex-col items-center justify-center rounded-lg border border-dashed px-6 py-12 text-center transition-colors ${
+              aria-label="Pilih direktori lokal dari komputer"
+              className={`flex cursor-pointer flex-col items-center justify-center rounded-lg border border-dashed px-6 py-10 text-center transition-colors ${
                 isDragging
                   ? 'border-blue-600 bg-blue-50/60'
                   : 'border-slate-300 bg-slate-50/60 hover:border-slate-400 hover:bg-slate-50'
               }`}
             >
               <input
-                ref={fileInputRef}
+                ref={folderInputRef}
                 type="file"
+                webkitdirectory=""
+                multiple
                 className="hidden"
-                onChange={(e) => handleFileChosen(e.target.files?.[0])}
+                onChange={(e) => handleLocalInputFiles(e.target.files)}
               />
               <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-700">
-                <Upload className="h-5 w-5" aria-hidden="true" />
+                <FolderUp className="h-5 w-5" aria-hidden="true" />
               </div>
-              {selectedFile ? (
+
+              {localFiles.length > 0 ? (
                 <div className="space-y-1">
-                  <p className="text-sm font-semibold text-slate-900">{selectedFile.name}</p>
-                  <p className="font-mono text-xs text-slate-500 tabular-nums">
-                    {(selectedFile.size / 1024).toFixed(1)} KB · Siap diinspeksi secara statis
+                  <p className="text-sm font-semibold text-slate-900">
+                    Folder terpilih: <span className="font-mono">{localRootName}</span>
+                  </p>
+                  <p className="font-mono text-xs text-slate-600 tabular-nums">
+                    {localFiles.length} berkas siap dipindai
+                    {localSkippedCount > 0 ? ` · ${localSkippedCount} dilewati (filter/ukuran)` : ''}
                   </p>
                 </div>
               ) : (
                 <div className="space-y-1">
                   <p className="text-sm font-semibold text-slate-900">
-                    Jatuhkan berkas di sini atau klik untuk memilih
+                    Jatuhkan folder dari PC di sini atau klik untuk memilih direktori
                   </p>
                   <p className="text-xs text-slate-500">
-                    Mendukung skrip (.ps1, .js, .py, .sh, .bat), dokumen (.pdf, .html, .eml), hingga biner (.exe, .apk, .zip) maks. 8 MB
+                    Memindai seluruh subdirektori secara rekursif (maks. {MAX_LOCAL_FILES} berkas, maks. 2 MB per berkas)
                   </p>
                 </div>
               )}
             </div>
 
-            <div className="flex flex-col gap-3 border-t border-slate-200 pt-5 sm:flex-row sm:items-center sm:justify-between">
-              <div className="flex items-center gap-2 text-xs text-slate-500">
-                <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" aria-hidden="true" />
-                <span>Berkas hanya dibaca sebagai byte statis dan tidak pernah dijalankan di server.</span>
+            {localFiles.length > 0 && (
+              <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4 space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-slate-700">Pratinjau Struktur Berkas</span>
+                  <span className="font-mono text-slate-500 tabular-nums">
+                    Menampilkan {Math.min(12, localFiles.length)} dari {localFiles.length} berkas
+                  </span>
+                </div>
+                <ul className="max-h-36 overflow-y-auto space-y-1 font-mono text-xs text-slate-700">
+                  {localFiles.slice(0, 12).map((item) => (
+                    <li key={item.relativePath} className="flex items-center justify-between gap-4">
+                      <span className="truncate">{item.relativePath}</span>
+                      <span className="shrink-0 text-slate-500 tabular-nums">
+                        {(item.file.size / 1024).toFixed(1)} KB
+                      </span>
+                    </li>
+                  ))}
+                </ul>
               </div>
+            )}
+
+            <div className="flex flex-col gap-4 border-t border-slate-200 pt-5 sm:flex-row sm:items-center sm:justify-between">
+              <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={excludeLocalVendor}
+                  onChange={(e) => setExcludeLocalVendor(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                />
+                <span>Lewati folder dependensi (node_modules, .git, vendor, dist)</span>
+              </label>
+
               <div className="flex items-center gap-3 shrink-0">
-                {selectedFile && (
+                {localFiles.length > 0 && (
                   <button
                     type="button"
                     disabled={isScanning}
                     onClick={() => {
-                      setSelectedFile(null);
-                      if (fileInputRef.current) fileInputRef.current.value = '';
+                      setLocalFiles([]);
+                      setLocalRootName('');
+                      setLocalSkippedCount(0);
+                      if (folderInputRef.current) folderInputRef.current.value = '';
                     }}
-                    className="rounded-lg border border-slate-200 px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 disabled:opacity-50"
+                    className="rounded-lg border border-slate-200 px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
                   >
-                    Hapus Pilihan
+                    Bersihkan
                   </button>
                 )}
                 <button
                   type="button"
-                  disabled={!selectedFile || isScanning}
-                  onClick={handleScanFile}
+                  disabled={localFiles.length === 0 || isScanning}
+                  onClick={handleScanLocalDirectory}
                   className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-5 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-blue-800 whitespace-nowrap shrink-0 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {isScanning ? (
                     <>
                       <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                      Memindai Berkas...
+                      Memindai Direktori PC...
                     </>
                   ) : (
                     <>
                       <ShieldAlert className="h-4 w-4" aria-hidden="true" />
-                      Mulai Pemindaian
+                      Pindai Direktori Lokal
                     </>
                   )}
                 </button>
               </div>
             </div>
           </div>
+        )}
+
+        {mode === 'directory-server' && (
+          <form onSubmit={handleScanServerDirectory} className="p-6 space-y-5">
+            <div className="space-y-2">
+              <label
+                htmlFor="server-dir-path"
+                className="block text-xs font-medium text-slate-700"
+              >
+                Jalur Direktori Server Web Target
+              </label>
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <input
+                  id="server-dir-path"
+                  type="text"
+                  value={serverPathInput}
+                  onChange={(e) => setServerPathInput(e.target.value)}
+                  placeholder="/var/www/html atau /app/applet/src"
+                  className="flex-1 rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
+                />
+                <button
+                  type="button"
+                  disabled={isBrowsingServer}
+                  onClick={() => loadServerDirectory(serverPathInput)}
+                  className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 whitespace-nowrap shrink-0"
+                >
+                  {isBrowsingServer ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Folder className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  Buka Jalur
+                </button>
+              </div>
+            </div>
+
+            {serverBrowse && (
+              <div className="rounded-lg border border-slate-200 bg-slate-50/70 divide-y divide-slate-200">
+                <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-medium text-slate-500">Pintasan:</span>
+                    {serverBrowse.quickPaths.map((qp) => (
+                      <button
+                        key={qp.path}
+                        type="button"
+                        onClick={() => loadServerDirectory(qp.path)}
+                        className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 whitespace-nowrap shrink-0"
+                      >
+                        {qp.label}
+                      </button>
+                    ))}
+                  </div>
+                  {serverBrowse.parentPath && (
+                    <button
+                      type="button"
+                      onClick={() => loadServerDirectory(serverBrowse.parentPath!)}
+                      className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:underline whitespace-nowrap shrink-0"
+                    >
+                      <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
+                      Naik Folder
+                    </button>
+                  )}
+                </div>
+
+                <div className="p-4 space-y-2">
+                  <div className="flex items-center justify-between text-xs text-slate-600">
+                    <span className="font-mono truncate">{serverBrowse.currentPath}</span>
+                    <span className="font-mono shrink-0 tabular-nums">
+                      {serverBrowse.directories.length} subfolder · {serverBrowse.fileCount} berkas di level ini
+                    </span>
+                  </div>
+                  {serverBrowse.directories.length > 0 ? (
+                    <div className="grid max-h-40 grid-cols-1 gap-1.5 overflow-y-auto sm:grid-cols-2 md:grid-cols-3">
+                      {serverBrowse.directories.map((dir) => (
+                        <button
+                          key={dir.fullPath}
+                          type="button"
+                          onClick={() => loadServerDirectory(dir.fullPath)}
+                          className="flex items-center justify-between rounded-md border border-slate-200 bg-white px-3 py-1.5 text-left text-xs text-slate-800 hover:border-blue-300 hover:bg-blue-50/40"
+                        >
+                          <span className="flex items-center gap-2 truncate">
+                            <Folder className="h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden="true" />
+                            <span className="truncate font-mono">{dir.name}</span>
+                          </span>
+                          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-slate-500">
+                      Tidak ada subdirektori di dalam folder ini. Siap dipindai langsung.
+                    </p>
+                  )}
+                </div>
+              </div>
+            )}
+
+            <div className="flex flex-col gap-4 border-t border-slate-200 pt-5 sm:flex-row sm:items-center sm:justify-between">
+              <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={excludeServerVendor}
+                  onChange={(e) => setExcludeServerVendor(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                />
+                <span>Lewati folder dependensi (node_modules, .git, vendor, dist)</span>
+              </label>
+
+              <button
+                type="submit"
+                disabled={isScanning || !serverPathInput.trim()}
+                className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-5 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-blue-800 whitespace-nowrap shrink-0 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {isScanning ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                    Memindai Direktori Server...
+                  </>
+                ) : (
+                  <>
+                    <Server className="h-4 w-4" aria-hidden="true" />
+                    Pindai Direktori Server
+                  </>
+                )}
+              </button>
+            </div>
+          </form>
         )}
 
         {mode === 'script' && (
@@ -344,7 +759,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({ onScanComple
                   type="text"
                   value={scriptLabel}
                   onChange={(e) => setScriptLabel(e.target.value)}
-                  placeholder="mis. loader.ps1 atau email-phishing.html"
+                  placeholder="mis. loader.ps1 atau shell.php"
                   className="w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
                 />
               </div>
@@ -372,14 +787,14 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({ onScanComple
                 htmlFor="script-content"
                 className="mb-1.5 block text-xs font-medium text-slate-700"
               >
-                Konten Skrip, Payload, atau Header Email
+                Konten Skrip, Payload, atau Konfigurasi Server
               </label>
               <textarea
                 id="script-content"
                 rows={10}
                 value={scriptContent}
                 onChange={(e) => setScriptContent(e.target.value)}
-                placeholder="Tempelkan kode PowerShell, Bash, JavaScript, Python, VBScript, atau cuplikan log mencurigakan..."
+                placeholder="Tempelkan kode PHP, PowerShell, Bash, JavaScript, Python, atau .htaccess..."
                 className="w-full rounded-lg border border-slate-200 bg-slate-950 p-4 font-mono text-xs leading-relaxed text-slate-100 placeholder:text-slate-500 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
               />
             </div>
@@ -475,13 +890,39 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({ onScanComple
         )}
       </section>
 
-      {/* Sampel Uji Cepat Bawah */}
+      {/* Skenario Uji Cepat Direktori & Skrip */}
       <section className="space-y-3">
-        <h2 className="text-sm font-semibold text-slate-900">
-          Skenario Uji Cepat
-        </h2>
+        <div className="flex items-center justify-between">
+          <h2 className="text-sm font-semibold text-slate-900">
+            Skenario Uji Cepat
+          </h2>
+          <div className="flex items-center gap-2 text-xs text-slate-500">
+            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
+            <span>Hanya membaca byte statis tanpa eksekusi berkas</span>
+          </div>
+        </div>
         <div className="grid grid-cols-1 gap-3 md:grid-cols-4">
-          {SAMPLE_PRESETS.map((preset) => (
+          <button
+            type="button"
+            disabled={isScanning}
+            onClick={handleScanDemoWebroot}
+            className="flex flex-col items-start justify-between rounded-xl border border-slate-200 bg-white p-4 text-left transition-colors hover:border-blue-300 hover:bg-blue-50/30 disabled:opacity-50"
+          >
+            <div className="space-y-1">
+              <p className="text-xs font-medium text-blue-700">Direktori Server Web</p>
+              <p className="text-sm font-semibold text-slate-900">
+                Simulasi Webroot Terinfeksi
+              </p>
+              <p className="text-xs text-slate-500">
+                5 berkas (webshell PHP, .htaccess hijack, skimmer JS)
+              </p>
+            </div>
+            <span className="mt-3 font-mono text-xs font-medium text-blue-700">
+              Jalankan simulasi
+            </span>
+          </button>
+
+          {SAMPLE_PRESETS.slice(0, 3).map((preset) => (
             <button
               key={preset.id}
               type="button"
