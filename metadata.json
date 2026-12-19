@@ -1,0 +1,6 @@
+{
+  "name": "GardaSiber AI",
+  "description": "Aplikasi antimalware berbasis web dengan analisis heuristik statis dan dukungan kecerdasan buatan untuk mendeteksi skrip berbahaya, file mencurigakan, dan tautan phishing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
